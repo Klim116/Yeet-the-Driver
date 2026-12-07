@@ -20,5 +20,13 @@
     },
     "payments": [],
     "leaderboards": [],
+    "social": {
+        "shares": [
+            {
+                "id": "score",
+                "url": "https://vk.ru/games/app54939472"
+            }
+        ]
+    },
     "sendAnalyticsEvents": true
 }

@@ -5,21 +5,7 @@ if (/iPhone|iPad|iPod|Android/i.test(navigator.userAgent)) {
     document.getElementsByTagName('head')[0].appendChild(meta)
 }
 
-// Канвас может ещё не существовать, если скрипт подключён раньше body —
-// поэтому ищем его лениво и при отсутствии создаём сами.
-function getUnityCanvas() {
-    let canvas = document.getElementById('canvas') || document.getElementById('unity-canvas')
-    if (!canvas) canvas = document.querySelector('canvas')
-    if (!canvas) {
-        console.warn('PlaygamaBridge: canvas не найден в DOM, создаю')
-        canvas = document.createElement('canvas')
-        canvas.id = 'canvas'
-        canvas.className = 'fullscreen-canvas'
-        canvas.style.cssText = 'position:absolute;top:0;left:0;width:100%;height:100%;background:#242424;touch-action:none;'
-        document.body.appendChild(canvas)
-    }
-    return canvas
-}
+const CANVAS = document.getElementById('canvas')
 const STORAGE_DATA_SEPARATOR = '{bridge_data_separator}'
 const STORAGE_KEYS_SEPARATOR = '{bridge_keys_separator}'
 const STORAGE_VALUES_SEPARATOR = '{bridge_values_separator}'
@@ -95,7 +81,7 @@ function completeProgressBarFilling() {
 
 window.addEventListener('pointerdown', () => {
     window.focus()
-    getUnityCanvas().focus()
+    CANVAS.focus()
 })
 
 let bridgeScript = null
@@ -151,18 +137,22 @@ function initializeBridge() {
             bridge.platform.on('audio_state_changed', isEnabled => sendMessageToUnity('OnAudioStateChanged', isEnabled.toString()))
             bridge.platform.on('pause_state_changed', isPaused => sendMessageToUnity('OnPauseStateChanged', isPaused.toString()))
 
+            if (bridge.multiplayer) {
+                subscribeMultiplayerEvents()
+            }
+
             let unityLoader = document.createElement('script')
             unityLoader.src = 'Build/Play Gama Eject.loader.js'
             unityLoader.onload = () => {
                 createUnityInstance(
-                    getUnityCanvas(),
+                    CANVAS,
                     {
                         dataUrl: 'Build/Play Gama Eject.data.unityweb',
                         frameworkUrl: 'Build/Play Gama Eject.framework.js.unityweb',
                         codeUrl: 'Build/Play Gama Eject.wasm.unityweb',
                         streamingAssetsUrl: 'StreamingAssets',
                         companyName: 'DefaultCompany',
-                        productName: 'Yeet the Driver',
+                        productName: 'YeetTheDriver',
                         productVersion: '0.1.0',
                         // matchWebGLToCanvasSize: false, // Uncomment this to separately control WebGL canvas render size and DOM element size.
                         // devicePixelRatio: 1, // Uncomment this to override low DPI rendering on high DPI displays.
@@ -170,8 +160,15 @@ function initializeBridge() {
                     onUnityLoadingProgressChanged)
                     .then((unityInstance) => {
                         window.unityInstance = unityInstance
-                        getUnityCanvas().focus()
+                        CANVAS.focus()
                         flushMessageQueue()
+                        // Страховка на уровне шаблона: если из игры game_ready не придёт,
+                        // платформа не снимет лоадер. Отправляем один раз, без дубля.
+                        setTimeout(() => {
+                            if (window.__gameReadySent) return
+                            window.__gameReadySent = true
+                            try { bridge.platform.sendMessage('game_ready') } catch (e) { }
+                        }, 4000)
                     })
                     .catch((error) => {
                         console.error(error)
@@ -302,24 +299,7 @@ window.getDeviceType = function() {
 }
 
 window.getSafeArea = function() {
-    // Отступы площадки приходят в CSS-пикселях, а Screen.width в Unity — размер
-    // буфера канваса (css * dpr), поэтому переводим в пиксели канваса.
-    try {
-        var sa = (window.bridge && bridge.device && bridge.device.safeArea) || null;
-        if (!sa) return "{}";
-
-        var canvas = document.getElementById('canvas');
-        var k = (canvas && window.innerWidth) ? canvas.width / window.innerWidth : 1;
-
-        return JSON.stringify({
-            top: Math.round((sa.top || 0) * k),
-            bottom: Math.round((sa.bottom || 0) * k),
-            left: Math.round((sa.left || 0) * k),
-            right: Math.round((sa.right || 0) * k)
-        });
-    } catch (e) {
-        return "{}";
-    }
+    return JSON.stringify(bridge.device.safeArea)
 }
 
 
@@ -691,8 +671,8 @@ window.leaderboardsSetScore = function(id, score) {
         })
 }
 
-window.leaderboardsGetEntries = function(id) {
-    bridge.leaderboards.getEntries(id)
+window.leaderboardsGetEntries = function(id, period) {
+    bridge.leaderboards.getEntries(id, { period })
         .then(data => {
             if (data) {
                 sendMessageToUnity('OnLeaderboardsGetEntriesCompletedSuccess', JSON.stringify(data))
@@ -956,4 +936,232 @@ window.notificationsCancelAll = function() {
         .catch(error => {
             sendMessageToUnity('OnNotificationsCancelAllCompletedFailed', 'false')
         })
+}
+
+// multiplayer
+// Unity's JsonUtility cannot parse free-form objects, so a flat object (properties, message data,
+// sync state) goes as a list of typed values and becomes Dictionary<string, object> in C#
+function toMultiplayerValueList(object) {
+    if (!object || typeof object !== 'object' || Array.isArray(object)) {
+        return []
+    }
+
+    return Object.keys(object).map(key => {
+        const value = object[key]
+        const type = typeof value === 'number' || typeof value === 'boolean' ? typeof value : 'string'
+        return {
+            key,
+            type,
+            stringValue: type === 'string' ? (typeof value === 'string' ? value : JSON.stringify(value)) : '',
+            numberValue: type === 'number' ? value : 0,
+            boolValue: type === 'boolean' ? value : false,
+        }
+    })
+}
+
+function prepareMultiplayerObject(value) {
+    const prepared = Object.assign({}, value, { propertyList: toMultiplayerValueList(value.properties) })
+    delete prepared.properties
+    // Room list items also carry the filter the room was created with
+    if (prepared.filter) {
+        prepared.filterList = toMultiplayerValueList(prepared.filter)
+        delete prepared.filter
+    }
+    return prepared
+}
+
+function stringifyMultiplayerObject(value) {
+    return value ? JSON.stringify(prepareMultiplayerObject(value)) : ''
+}
+
+function stringifyMultiplayerList(values) {
+    return JSON.stringify((values || []).map(prepareMultiplayerObject))
+}
+
+function prepareMultiplayerMessage(message) {
+    return {
+        type: message.type,
+        dataList: toMultiplayerValueList(message.data),
+        from: message.from,
+    }
+}
+
+// Messages wait here and C# takes them once per frame, see PlaygamaBridgeMultiplayerTakeMessages
+const multiplayerMessageQueue = []
+
+function takeMultiplayerMessages() {
+    if (multiplayerMessageQueue.length === 0) {
+        return ''
+    }
+
+    return JSON.stringify(multiplayerMessageQueue.splice(0).map(prepareMultiplayerMessage))
+}
+
+// Other events go right away, so queued messages are delivered first to keep the order
+function sendMultiplayerEventToUnity(name, value) {
+    if (multiplayerMessageQueue.length > 0) {
+        sendMessageToUnity('OnMultiplayerMessagesReceived', takeMultiplayerMessages())
+    }
+
+    sendMessageToUnity(name, value)
+}
+
+function subscribeMultiplayerEvents() {
+    bridge.multiplayer.on('multiplayer_state_changed', state => sendMultiplayerEventToUnity('OnMultiplayerStateChanged', state))
+    bridge.multiplayer.on('multiplayer_room_left', reason => sendMultiplayerEventToUnity('OnMultiplayerRoomLeft', reason))
+    bridge.multiplayer.on('multiplayer_room_updated', room => sendMultiplayerEventToUnity('OnMultiplayerRoomUpdated', stringifyMultiplayerObject(room)))
+    bridge.multiplayer.on('multiplayer_player_joined', player => sendMultiplayerEventToUnity('OnMultiplayerPlayerJoined', stringifyMultiplayerObject(player)))
+    bridge.multiplayer.on('multiplayer_player_left', player => sendMultiplayerEventToUnity('OnMultiplayerPlayerLeft', stringifyMultiplayerObject(player)))
+    bridge.multiplayer.on('multiplayer_player_updated', player => sendMultiplayerEventToUnity('OnMultiplayerPlayerUpdated', stringifyMultiplayerObject(player)))
+    bridge.multiplayer.on('multiplayer_host_changed', player => sendMultiplayerEventToUnity('OnMultiplayerHostChanged', stringifyMultiplayerObject(player)))
+    bridge.multiplayer.on('multiplayer_message_received', message => multiplayerMessageQueue.push(message))
+    bridge.multiplayer.on('multiplayer_sync_state_received', state => sendMultiplayerEventToUnity('OnMultiplayerSyncStateReceived', JSON.stringify(toMultiplayerValueList(state))))
+}
+
+function getMultiplayerErrorCode(error) {
+    return (error && error.code) || ''
+}
+
+window.getIsMultiplayerSupported = function() {
+    return Boolean(bridge.multiplayer && bridge.multiplayer.isSupported).toString()
+}
+
+// Room state in one call: C# caches it and asks again only after a multiplayer event
+window.getMultiplayerSnapshot = function() {
+    const multiplayer = bridge.multiplayer
+    return JSON.stringify({
+        state: multiplayer.state,
+        isInRoom: multiplayer.isInRoom,
+        isHost: multiplayer.isHost,
+        playerId: multiplayer.playerId || '',
+        hostId: multiplayer.hostId || '',
+        roomId: multiplayer.roomId || '',
+        room: multiplayer.room ? prepareMultiplayerObject(multiplayer.room) : null,
+        players: multiplayer.players.map(prepareMultiplayerObject),
+    })
+}
+
+window.takeMultiplayerMessages = takeMultiplayerMessages
+
+window.getIsMultiplayerInviteSupported = function() {
+    return bridge.multiplayer.isInviteSupported.toString()
+}
+
+window.getMultiplayerLaunchRoomId = function() {
+    return bridge.multiplayer.launchRoomId || ''
+}
+
+window.getMultiplayerRegion = function() {
+    return bridge.multiplayer.region || ''
+}
+
+window.getMultiplayerSyncState = function() {
+    return JSON.stringify(toMultiplayerValueList(bridge.multiplayer.syncState))
+}
+
+window.multiplayerCreateRoom = function(options) {
+    options = JSON.parse(options)
+
+    bridge.multiplayer.createRoom(options)
+        .then(roomId => {
+            sendMessageToUnity('OnMultiplayerCreateRoomCompletedSuccess', roomId)
+        })
+        .catch(error => {
+            sendMessageToUnity('OnMultiplayerCreateRoomCompletedFailed', getMultiplayerErrorCode(error))
+        })
+}
+
+window.multiplayerJoinRoom = function(roomId, options) {
+    options = JSON.parse(options)
+
+    bridge.multiplayer.joinRoom(roomId, options)
+        .then(() => {
+            sendMessageToUnity('OnMultiplayerJoinRoomCompletedSuccess', '')
+        })
+        .catch(error => {
+            sendMessageToUnity('OnMultiplayerJoinRoomCompletedFailed', getMultiplayerErrorCode(error))
+        })
+}
+
+window.multiplayerJoinOrCreateRoom = function(options) {
+    options = JSON.parse(options)
+
+    bridge.multiplayer.joinOrCreateRoom(options)
+        .then(roomId => {
+            sendMessageToUnity('OnMultiplayerJoinOrCreateRoomCompletedSuccess', roomId)
+        })
+        .catch(error => {
+            sendMessageToUnity('OnMultiplayerJoinOrCreateRoomCompletedFailed', getMultiplayerErrorCode(error))
+        })
+}
+
+window.multiplayerGetRooms = function(options) {
+    options = JSON.parse(options)
+
+    bridge.multiplayer.getRooms(options)
+        .then(rooms => {
+            sendMessageToUnity('OnMultiplayerGetRoomsCompletedSuccess', stringifyMultiplayerList(rooms))
+        })
+        .catch(error => {
+            sendMessageToUnity('OnMultiplayerGetRoomsCompletedFailed', getMultiplayerErrorCode(error))
+        })
+}
+
+window.multiplayerGetRegions = function() {
+    bridge.multiplayer.getRegions()
+        .then(regions => {
+            sendMessageToUnity('OnMultiplayerGetRegionsCompletedSuccess', JSON.stringify(regions))
+        })
+        .catch(error => {
+            sendMessageToUnity('OnMultiplayerGetRegionsCompletedFailed', getMultiplayerErrorCode(error))
+        })
+}
+
+window.multiplayerSetRegion = function(region) {
+    bridge.multiplayer.setRegion(region)
+}
+
+window.multiplayerInviteToRoom = function(options) {
+    options = JSON.parse(options)
+
+    bridge.multiplayer.inviteToRoom(options)
+        .then(() => {
+            sendMessageToUnity('OnMultiplayerInviteToRoomCompletedSuccess', '')
+        })
+        .catch(error => {
+            sendMessageToUnity('OnMultiplayerInviteToRoomCompletedFailed', getMultiplayerErrorCode(error))
+        })
+}
+
+window.multiplayerLeaveRoom = function() {
+    bridge.multiplayer.leaveRoom()
+}
+
+window.multiplayerSetRoomOpen = function(isOpen) {
+    bridge.multiplayer.setRoomOpen(isOpen === 'true')
+}
+
+window.multiplayerSetRoomVisible = function(isVisible) {
+    bridge.multiplayer.setRoomVisible(isVisible === 'true')
+}
+
+window.multiplayerSetRoomProperties = function(properties) {
+    bridge.multiplayer.setRoomProperties(JSON.parse(properties))
+}
+
+window.multiplayerSetPlayerProperties = function(properties) {
+    bridge.multiplayer.setPlayerProperties(JSON.parse(properties))
+}
+
+// to: 'all' / 'others' / 'host', a player id or a JSON array of player ids
+window.multiplayerSend = function(type, data, to) {
+    if (data) {
+        data = JSON.parse(data)
+    }
+
+    bridge.multiplayer.send(type, data, { to: to.charAt(0) === '[' ? JSON.parse(to) : to })
+}
+
+window.multiplayerSetSyncState = function(state) {
+    bridge.multiplayer.setSyncState(JSON.parse(state))
 }
